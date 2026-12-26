@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+frontend/build/
+frontend/.svelte-kit/
+frontend/test-results/
+frontend/playwright-report/
+frontend/storybook-static/
+*.log
+.DS_Store
+macos/.build/
+macos/**/xcuserdata/
