@@ -1,0 +1,44 @@
+# Production shape. Every secret is required and comes from your secret manager; nothing
+# has a default. TLS terminates at your proxy or load balancer in front of `web`.
+# See docs/deployment.md for the full procedure, backups and rollback.
+name: driftgauge
+
+x-backend: &backend
+  image: ${DRIFTGAUGE_API_IMAGE:?set the API image tag to deploy}
+
+services:
+  migrate:
+    <<: *backend
+    restart: "no"
+    command: ["python", "-m", "driftgauge.bootstrap", "migrate"]
+    environment:
+      DRIFTGAUGE_MIGRATION_DATABASE_URL: ${DRIFTGAUGE_MIGRATION_DATABASE_URL:?}
+      DRIFTGAUGE_APP_DB_PASSWORD: ${DRIFTGAUGE_APP_DB_PASSWORD:?}
+
+  api:
+    <<: *backend
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      DRIFTGAUGE_DATABASE_URL: ${DRIFTGAUGE_DATABASE_URL:?}
+      DRIFTGAUGE_MASTER_KEY: ${DRIFTGAUGE_MASTER_KEY:?}
+      DRIFTGAUGE_COOKIE_SECURE: "true"
+      DRIFTGAUGE_DEMO_MODE: "false"
+      DRIFTGAUGE_CLERK_PUBLISHABLE_KEY: ${DRIFTGAUGE_CLERK_PUBLISHABLE_KEY:?}
+      DRIFTGAUGE_CLERK_AUTHORIZED_PARTIES: ${DRIFTGAUGE_CLERK_AUTHORIZED_PARTIES:?}
+      DRIFTGAUGE_LLM_ENABLED: "false"
+    # No depends_on for the one-shot `migrate`: the API waits for the schema at start-up.
+
+  web:
+    image: ${DRIFTGAUGE_WEB_IMAGE:?set the web image tag to deploy}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      - api

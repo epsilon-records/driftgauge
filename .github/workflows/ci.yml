@@ -1,0 +1,113 @@
+name: CI
+
+on:
+  pull_request:
+    paths: ["backend/**", "frontend/**", "docker-compose*.yml", ".github/workflows/ci.yml"]
+  workflow_dispatch:
+    inputs:
+      browser_tests:
+        description: Also run the browser tests against the demo stack
+        type: boolean
+        default: false
+      macos_tests:
+        description: Also build and test the macOS app (macOS runners cost ten times more)
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.filter.outputs.backend }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - id: filter
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          if [ -z "$base" ]; then echo "backend=true" >> "$GITHUB_OUTPUT"; echo "frontend=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          files=$(git diff --name-only "$base" HEAD)
+          echo "backend=$(echo "$files" | grep -q '^backend/\|^.github/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          echo "frontend=$(echo "$files" | grep -q '^frontend/\|^.github/' && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  backend:
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17
+        # Throwaway database on the job's private network: no credential to keep.
+        env: { POSTGRES_HOST_AUTH_METHOD: trust, POSTGRES_DB: driftgauge_test }
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: 127.0.0.1
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGDATABASE: driftgauge_test
+    defaults: { run: { working-directory: backend } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: backend }
+      - uses: astral-sh/setup-uv@v5
+        with: { enable-cache: true, cache-dependency-glob: backend/uv.lock }
+      - run: uv sync --frozen
+      - run: uv run ruff check .
+      - run: uv run pytest
+
+  frontend:
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { working-directory: frontend } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: frontend }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - run: npm ci
+      - run: npm run check
+      - run: npm run test:unit
+      - run: npm run build
+
+  browser:
+    if: github.event_name == 'workflow_dispatch' && inputs.browser_tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build -d
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: frontend/package-lock.json }
+      - working-directory: frontend
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npx wait-on -t 180000 http://127.0.0.1:8080/api/v1/health
+          npm run test:e2e
+      - if: failure()
+        run: docker compose logs --tail 200
+
+  # Manual only, to keep macOS minutes down. Day to day the app is built on our own Mac.
+  macos:
+    if: github.event_name == 'workflow_dispatch' && inputs.macos_tests
+    runs-on: macos-15
+    timeout-minutes: 20
+    defaults: { run: { working-directory: macos } }
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: macos }
+      - run: swift build
+      - run: swift test
