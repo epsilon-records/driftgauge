@@ -1,0 +1,84 @@
+# One-command synthetic demo:  docker compose up --build   then open http://localhost:8080
+#
+# This file is for the demo only. It seeds one synthetic account and serves plain HTTP on
+# localhost. It contains no passwords or keys: the `secrets` service creates random database
+# credentials and the encryption key on first start and keeps them in the `keys` volume.
+# For a real deployment use docker-compose.prod.yml and docs/deployment.md.
+name: driftgauge
+
+x-backend: &backend
+  build: ./backend
+  restart: "no"
+
+# `secrets` and `migrate` run once and exit. Nothing lists them under depends_on: the
+# services that need their results wait for them at start-up instead, which behaves the
+# same under Docker Compose and Podman Compose.
+services:
+  secrets:
+    <<: *backend
+    command: ["python", "-m", "driftgauge.bootstrap", "secrets"]
+    environment:
+      DRIFTGAUGE_SECRETS_DIR: /run/driftgauge
+    volumes:
+      - keys:/run/driftgauge
+
+  db:
+    image: docker.io/library/postgres:17
+    # Wait for the generated credential before PostgreSQL starts for the first time.
+    entrypoint:
+      - sh
+      - -c
+      - until [ -s /run/driftgauge/owner_db ]; do sleep 1; done; exec docker-entrypoint.sh postgres
+    environment:
+      POSTGRES_USER: driftgauge_owner
+      POSTGRES_PASSWORD_FILE: /run/driftgauge/owner_db
+      POSTGRES_DB: driftgauge
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - keys:/run/driftgauge:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U driftgauge_owner -d driftgauge"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  migrate:
+    <<: *backend
+    command: ["python", "-m", "driftgauge.bootstrap", "migrate"]
+    environment:
+      DRIFTGAUGE_SECRETS_DIR: /run/driftgauge
+    volumes:
+      - keys:/run/driftgauge:ro
+    depends_on:
+      - db
+
+  api:
+    <<: *backend
+    restart: unless-stopped
+    environment:
+      DRIFTGAUGE_SECRETS_DIR: /run/driftgauge
+      DRIFTGAUGE_DEMO_MODE: "true"
+      # Epsilon ID (Clerk). Optional for the demo; the publishable key is public, not a secret.
+      # Taken from your shell when set; left out otherwise.
+      DRIFTGAUGE_CLERK_PUBLISHABLE_KEY:
+      DRIFTGAUGE_CLERK_AUTHORIZED_PARTIES: ${DRIFTGAUGE_CLERK_AUTHORIZED_PARTIES:-http://localhost:8080}
+      DRIFTGAUGE_COOKIE_SECURE: "false"
+    volumes:
+      - keys:/run/driftgauge:ro
+    depends_on:
+      - db
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        DRIFTGAUGE_CLERK_FRONTEND_API:
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${DRIFTGAUGE_PORT:-8080}:8080"
+    depends_on:
+      - api
+
+volumes:
+  db-data:
+  keys:
